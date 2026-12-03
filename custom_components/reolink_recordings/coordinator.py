@@ -533,30 +533,47 @@ class ReolinkRecordingsCoordinator:
         if not dates:
             return {"camera": camera_name, "error": "No dates available"}
         
-        latest_date = dates[0]
-        _LOGGER.debug(f"Selected latest date for {camera_name}: {latest_date['title']}")
-        
-        # Step 4: Get recordings for the latest date
-        date_result = await self._browse_media(latest_date["media_content_id"], token)
-        
-        if "children" not in date_result or not date_result["children"]:
-            return {"camera": camera_name, "date": latest_date["title"], "error": "No recordings found"}
-        
-        # Log recordings found for debugging
-        if date_result["children"]:
-            _LOGGER.debug(f"Found {len(date_result['children'])} recordings for {camera_name} on {latest_date['title']}")
-            for rec in date_result["children"][:5]:  # Log first 5 recordings
-                _LOGGER.debug(f"Recording: {rec['title']}")
-        else:
-            _LOGGER.warning(f"No recordings found for {camera_name} on {latest_date['title']}")
-            
-        # Sort recordings by title (which contains the timestamp HH:MM:SS) to get the latest
-        recordings = sorted(date_result["children"], key=lambda x: x["title"], reverse=True)
-        
-        if not recordings:
-            return {"camera": camera_name, "date": latest_date["title"], "error": "No recordings available"}
-        
-        latest_recording = recordings[0]
+        # Step 4: Get recordings for the newest date that actually holds video files.
+        # The hub lists event-type subfolders (e.g. "Vehicle") next to the files for a
+        # day. Their titles sort above any "HH:MM:SS ..." file title, so sorting the
+        # children unfiltered picks a folder whose media id cannot be resolved
+        # ("Unknown media item EVE|..."), which silently freezes the sensor. Days can
+        # also exist with no files at all, so walk back until a day yields a video.
+        def _is_video_item(item: dict[str, Any]) -> bool:
+            """True only for real recording files, not event/day subfolders."""
+            if item.get("media_class") == "video":
+                return True
+            return str(item.get("media_content_id", "")).startswith(
+                ("media-source://reolink/FILE|", "media-source://reolink/FILES|")
+            ) and item.get("media_class") != "directory"
+
+        latest_date = None
+        latest_recording = None
+        for candidate_date in dates[:10]:
+            date_result = await self._browse_media(candidate_date["media_content_id"], token)
+            children = date_result.get("children") or []
+            recordings = sorted(
+                (item for item in children if _is_video_item(item)),
+                key=lambda x: x["title"],
+                reverse=True,  # Descending: newest "HH:MM:SS ..." first
+            )
+            if not recordings:
+                _LOGGER.debug(
+                    f"No video files for {camera_name} on {candidate_date['title']} "
+                    f"({len(children)} children listed); checking the previous day"
+                )
+                continue
+
+            _LOGGER.debug(
+                f"Found {len(recordings)} recording(s) for {camera_name} on "
+                f"{candidate_date['title']}: {[r['title'] for r in recordings[:5]]}"
+            )
+            latest_date = candidate_date
+            latest_recording = recordings[0]
+            break
+
+        if latest_date is None or latest_recording is None:
+            return {"camera": camera_name, "error": "No recordings found"}
         
         # Extract recording details
         title_parts = latest_recording["title"].split(" ")
