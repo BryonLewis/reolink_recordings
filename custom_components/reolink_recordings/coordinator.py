@@ -641,17 +641,24 @@ class ReolinkRecordingsCoordinator:
             # Check if we already have this exact recording
             recording_id = camera_data.get("recording_id")
             cached_recording = self.recording_cache.get(consistent_camera_name)
-            
-            # Check if we would normally skip this download due to caching
-            if recording_id and cached_recording and recording_id == cached_recording["recording_id"]:
+
+            # Fixed slug for filename consistency
+            camera_slug = consistent_camera_name.lower().replace(" ", "_")
+            expected_video_path = self.recordings_dir / f"{camera_slug}_latest.mp4"
+
+            # Cache hits only count when the file they describe is still on disk.
+            # A metadata entry can outlive its mp4 (manual cleanup, storage pruning,
+            # a failed write), and trusting it leaves the sensor pointing at a 404.
+            if (
+                recording_id
+                and cached_recording
+                and recording_id == cached_recording["recording_id"]
+                and expected_video_path.exists()
+            ):
                 if self.enable_caching:
                     _LOGGER.info(f"Skipping download for {camera_name} - already have the same recording (ID: {recording_id})")
-                    
-                    # Create a fixed slug for filename consistency
-                    camera_slug = consistent_camera_name.lower().replace(" ", "_")
-                    
-                    # Define expected file paths
-                    video_path = self.recordings_dir / f"{camera_slug}_latest.mp4"
+
+                    video_path = expected_video_path
                     gif_path = self.recordings_dir / f"{camera_slug}_latest.gif"
                     jpg_path = self.recordings_dir / f"{camera_slug}_latest.jpg"
                     
@@ -679,6 +686,11 @@ class ReolinkRecordingsCoordinator:
                 else:
                     _LOGGER.info(f"Caching disabled - re-downloading recording for {camera_name} (ID: {recording_id})")
                     # Continue with download even though we have the same recording
+            elif recording_id and cached_recording and recording_id == cached_recording["recording_id"]:
+                _LOGGER.info(
+                    f"Cached metadata for {camera_name} matches (ID: {recording_id}) but "
+                    f"{expected_video_path.name} is missing from disk - re-downloading"
+                )
             
             # Create a fixed filename for the latest recording from this camera
             filename = f"{consistent_camera_name.replace(' ', '_').lower()}_latest.mp4"
