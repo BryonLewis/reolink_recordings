@@ -5,8 +5,10 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import time
 from typing import Any
+from urllib.parse import urljoin
 
 import websockets
 
@@ -719,16 +721,28 @@ class ReolinkRecordingsCoordinator:
                 continue
             
             try:
-                # Try direct proxy method first
-                url = self._proxy_url(media_id)
-                async with self.session.get(url, headers=headers) as response:
-                    if response.status != 200:
-                        # Fall back to WebSocket method
-                        url = await self._ws_resolve(media_id, token)
-                
+                # Resolve through the media source first: it is the only path that
+                # returns a URL whose base is right for HLS playlists, and HA now
+                # serves recordings as HLS rather than a direct mp4.
+                try:
+                    url = await self._ws_resolve(media_id, token)
+                except Exception as resolve_err:
+                    _LOGGER.debug(
+                        f"media_source/resolve_media failed for {consistent_camera_name}: {resolve_err}; "
+                        "falling back to the media proxy URL"
+                    )
+                    url = self._proxy_url(media_id)
+
                 # Now download the file
                 await self._download_file(url, headers, dest_path)
-                
+
+                # Guard against a playlist/fragment being saved as the video: if the
+                # file is not a real mp4, ffmpeg and the dashboard link both break.
+                if dest_path.exists() and dest_path.stat().st_size < 1024:
+                    raise RuntimeError(
+                        f"Downloaded recording is only {dest_path.stat().st_size} bytes"
+                    )
+
                 # Record the video path in our mapping
                 # Store using both original and consistent camera names for reliability
                 self.recording_paths[camera_name] = str(dest_path)
@@ -976,6 +990,60 @@ class ReolinkRecordingsCoordinator:
         if proc.returncode != 0:
             raise RuntimeError("ffmpeg failed to generate JPG snapshot")
 
+    async def _assemble_hls(
+        self, playlist_url: str, headers: dict[str, str], dest_path: Path
+    ) -> int:
+        """Download an HLS playlist's fMP4 init section and segments into one mp4.
+
+        Home Assistant's Reolink media source now hands back an HLS playlist for a
+        recording instead of the file itself. Concatenating the init section with
+        its media segments produces the original fragmented MP4, which keeps the
+        snapshot step (ffmpeg) and the dashboard's video link working.
+        """
+        async with self.session.get(playlist_url, headers=headers) as response:
+            response.raise_for_status()
+            playlist = await response.text()
+
+        if "#EXT-X-KEY" in playlist:
+            raise RuntimeError("HLS playlist is encrypted; cannot assemble the recording")
+
+        base_url = playlist_url.split("?")[0].rsplit("/", 1)[0] + "/"
+        init_uri = None
+        segments: list[str] = []
+        for line in playlist.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith("#EXT-X-MAP:"):
+                match = re.search(r'URI="([^"]+)"', line)
+                if match:
+                    init_uri = match.group(1)
+                continue
+            if line.startswith("#"):
+                continue
+            segments.append(line)
+
+        if not segments:
+            raise RuntimeError("HLS playlist contains no media segments")
+
+        uris = [init_uri] if init_uri else []
+        uris.extend(segments)
+
+        file_size = 0
+        with open(dest_path, "wb") as handle:
+            for uri in uris:
+                segment_url = urljoin(base_url, uri)
+                async with self.session.get(segment_url, headers=headers) as response:
+                    response.raise_for_status()
+                    async for chunk in response.content.iter_chunked(CHUNK_SIZE):
+                        if chunk:
+                            file_size += len(chunk)
+                            handle.write(chunk)
+
+        if file_size == 0:
+            raise RuntimeError("HLS download produced an empty file")
+        return file_size
+
     async def _download_file(self, url: str, headers: dict[str, str], dest_path: Path):
         """Download a file from a URL and save it to the destination path."""
         # Ensure the directory exists
@@ -989,10 +1057,26 @@ class ReolinkRecordingsCoordinator:
         file_size = 0
         
         try:
+            # HA's Reolink media source resolves a recording to an HLS playlist
+            # (/api/reolink/hls/.../playlist.m3u8) rather than the raw mp4. Writing
+            # that response to a .mp4 leaves a text playlist behind, so assemble
+            # the fMP4 init section plus its segments instead.
+            if ".m3u8" in url.split("?")[0].lower():
+                file_size = await self._assemble_hls(url, headers, dest_path)
+                download_time = time.time() - start_time
+                _LOGGER.debug(
+                    f"Assembled HLS recording: {file_size} bytes in {download_time:.2f} seconds"
+                )
+                return
+
             async with self.session.get(url, headers=headers) as response:
                 response.raise_for_status()
                 _LOGGER.debug(f"Download response status: {response.status}")
-                _LOGGER.debug(f"Response headers: {response.headers}")
+                content_type = (response.headers.get("content-type") or "").lower()
+                if "mpegurl" in content_type:
+                    raise RuntimeError(
+                        "Media endpoint returned an HLS playlist; resolve the recording first"
+                    )
                 
                 with open(dest_path, "wb") as f:
                     async for chunk in response.content.iter_chunked(CHUNK_SIZE):
