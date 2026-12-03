@@ -37,8 +37,17 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 CHUNK_SIZE = 4 * 1024 * 1024  # 4 MiB
+MIN_RECORDING_BYTES = 1024  # anything smaller is a playlist or error page, not a video
 _REDACTED = "***REDACTED***"
 _SENSITIVE_KEYS = frozenset({"access_token", "Authorization", "authorization"})
+
+
+def _recording_file_is_usable(path: Path) -> bool:
+    """Return True when the path holds a plausible recording, not a stub/playlist."""
+    try:
+        return path.exists() and path.stat().st_size >= MIN_RECORDING_BYTES
+    except OSError:
+        return False
 
 
 def _redact_for_log(value: Any) -> Any:
@@ -655,7 +664,7 @@ class ReolinkRecordingsCoordinator:
                 recording_id
                 and cached_recording
                 and recording_id == cached_recording["recording_id"]
-                and expected_video_path.exists()
+                and _recording_file_is_usable(expected_video_path)
             ):
                 if self.enable_caching:
                     _LOGGER.info(f"Skipping download for {camera_name} - already have the same recording (ID: {recording_id})")
@@ -738,7 +747,7 @@ class ReolinkRecordingsCoordinator:
 
                 # Guard against a playlist/fragment being saved as the video: if the
                 # file is not a real mp4, ffmpeg and the dashboard link both break.
-                if dest_path.exists() and dest_path.stat().st_size < 1024:
+                if dest_path.exists() and dest_path.stat().st_size < MIN_RECORDING_BYTES:
                     raise RuntimeError(
                         f"Downloaded recording is only {dest_path.stat().st_size} bytes"
                     )
