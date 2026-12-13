@@ -15,16 +15,20 @@ from homeassistant.data_entry_flow import FlowResult
 
 from .const import (
     CONF_ACCESS_TOKEN,
+    CONF_ARCHIVE_ENABLED,
     CONF_ENABLE_CACHING,
     CONF_ENABLE_EVENT_DRIVEN,
     CONF_MOTION_SENSOR_MAPPING,
     CONF_RESOLUTION_PREFERENCE,
+    CONF_RETENTION_DAYS,
     CONF_SNAPSHOT_FORMAT,
     CONF_STORAGE_PATH,
     CONF_UPLOAD_DELAY,
+    DEFAULT_ARCHIVE_ENABLED,
     DEFAULT_ENABLE_CACHING,
     DEFAULT_ENABLE_EVENT_DRIVEN,
     DEFAULT_RESOLUTION_PREFERENCE,
+    DEFAULT_RETENTION_DAYS,
     DEFAULT_SCAN_INTERVAL,
     DEFAULT_SNAPSHOT_FORMAT,
     DEFAULT_STORAGE_PATH,
@@ -193,7 +197,14 @@ class ReolinkRecordingsOptionsFlow(config_entries.OptionsFlow):
                     CONF_UPLOAD_DELAY, DEFAULT_UPLOAD_DELAY
                 ),
             ): vol.All(vol.Coerce(int), vol.Range(min=5, max=300)),
-            # Media player option removed - always using direct API
+            vol.Optional(
+                CONF_ARCHIVE_ENABLED,
+                default=current_options.get(CONF_ARCHIVE_ENABLED, DEFAULT_ARCHIVE_ENABLED),
+            ): bool,
+            vol.Optional(
+                CONF_RETENTION_DAYS,
+                default=current_options.get(CONF_RETENTION_DAYS, DEFAULT_RETENTION_DAYS),
+            ): vol.All(vol.Coerce(int), vol.Range(min=1, max=30)),
         }
 
         return self.async_show_form(

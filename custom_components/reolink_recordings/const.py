@@ -2,6 +2,13 @@
 
 DOMAIN = "reolink_recordings"
 
+CONF_ARCHIVE_ENABLED = "archive_enabled"
+DEFAULT_ARCHIVE_ENABLED = True
+CONF_RETENTION_DAYS = "retention_days"
+DEFAULT_RETENTION_DAYS = 7
+ARCHIVE_INDEX_VERSION = 1
+ARCHIVE_DIRNAME = "archive"
+
 # Configuration
 DEFAULT_SCAN_INTERVAL = 15  # minutes
 DEFAULT_STORAGE_PATH = "reolink_recordings"

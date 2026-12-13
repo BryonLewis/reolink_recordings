@@ -15,6 +15,7 @@ Originally created by [@rcourtna](https://github.com/rcourtna); maintained by [@
 - Creates sensors with attributes containing recording details
 - Detects specific event types (Motion, Person, Vehicle, Animal) from recording metadata
 - Uses fixed filenames for latest recordings to simplify dashboard usage
+- Keeps a rolling archive of downloaded clips (7 days by default), browsable by camera in Media or on the [archive card](#viewing-older-recordings)
 - Enables auto-refreshing images on your dashboard
 - Provides tap-to-expand functionality for quick viewing
 - Generates high-quality animated GIF previews (640px width) and JPG snapshots (1024px width)
@@ -55,6 +56,13 @@ After setup, you can adjust these options:
 - Resolution Preference: Choose between high-resolution (default) or low-resolution streams when browsing recordings
 - Enable Event-Driven Discovery: When enabled, motion sensors can trigger a targeted discovery for the mapped camera instead of waiting for the next scan interval (default: on)
 - Upload Delay: Seconds to wait after motion before checking the Home Hub for a new recording (default: 30; range 5–300). Gives the hub time to finish uploading.
+
+#### Archive options
+
+| Option | Default | Behavior |
+| --- | --- | --- |
+| Keep an archive of past clips (`archive_enabled`) | On | Turning this off stops both archiving and pruning. Existing files stay in place. |
+| Delete archived clips after (days) (`retention_days`) | 7 | Choose 1–30 days. Shortening the window can delete older clips on the next refresh. |
 
 #### Event-driven discovery
 
@@ -262,6 +270,9 @@ The sensor state combines the recording date, timestamp, and event type in a for
 ```
 
 ### Available Attributes
+
+- `archive_count`: Number of archived clips for this camera
+- `archive_retention_days`: Configured retention period in days
 Each sensor has these attributes:
 - `date`: The recording date (e.g., "2025/7/20")
 - `timestamp`: The recording time (e.g., "17:21:21")
@@ -279,6 +290,21 @@ These attributes can be used in automations, templates, and dashboard cards.
 Recordings are stored under `<config>/reolink_recordings/recordings/` by default (outside the public `www/` directory). They are served through Home Assistant's authenticated media source at `/media-source/reolink_recordings/...`, so only logged-in users can access surveillance footage.
 
 Each connected camera has fixed filenames for the latest recording (`camera_name_latest.mp4`), animated preview (`camera_name_latest.gif`), and snapshot (`camera_name_latest.jpg`) for easy reference in dashboards and automations.
+
+### Viewing older recordings
+
+Open **Media → Reolink Recordings** and select a camera. The archive starts with new downloads; it does **not** backfill the hub's history. If several events occur between scans, only the latest clip may be downloaded.
+
+To browse clips on a dashboard, add `/local/reolink-archive-card.js?v=0.4.0` as a **JavaScript module** under **Settings → Dashboards → Resources**, then add a manual card:
+
+```yaml
+type: custom:reolink-archive-card
+show_filters: true  # Optional event filters
+```
+
+**Playback:** HEVC (H.265) clips may not play inline in Chrome or Firefox. Try Safari on macOS or iOS, or download the MP4 and open it in an HEVC-capable player.
+
+**Retention is per Home Assistant instance.** Each instance stores its own downloads under `<storage_path>/recordings/archive/<camera_slug>/`. At the end of each refresh with archiving enabled, the integration deletes expired clips and their previews. It never prunes `*_latest.*` or deletes recordings from the hub. Age is based on the hub's recording timestamp, not the download date. If clips disappear early or linger, check that the hub and Home Assistant clocks agree.
 
 ### Upgrading from earlier versions
 

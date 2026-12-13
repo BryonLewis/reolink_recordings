@@ -1,11 +1,12 @@
 """Data coordinator for Reolink Recordings."""
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import logging
 import os
 from pathlib import Path
 import re
+from tempfile import TemporaryDirectory
 import time
 from typing import Any
 from urllib.parse import urljoin
@@ -17,15 +18,21 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.util import dt as dt_util
 
+from .archive import archive_clip_stem, camera_slug, clip_datetime_from_stem, commit_file, link_or_copy, refresh_index
 from .const import (
+    ARCHIVE_DIRNAME,
+    CONF_ARCHIVE_ENABLED,
     CONF_ENABLE_CACHING,
     CONF_ENABLE_EVENT_DRIVEN,
     CONF_RESOLUTION_PREFERENCE,
+    CONF_RETENTION_DAYS,
     CONF_SNAPSHOT_FORMAT,
     CONF_UPLOAD_DELAY,
+    DEFAULT_ARCHIVE_ENABLED,
     DEFAULT_ENABLE_CACHING,
     DEFAULT_ENABLE_EVENT_DRIVEN,
     DEFAULT_RESOLUTION_PREFERENCE,
+    DEFAULT_RETENTION_DAYS,
     DEFAULT_SNAPSHOT_FORMAT,
     DEFAULT_UPLOAD_DELAY,
     EVENT_RECORDING_UPDATED,
@@ -137,6 +144,11 @@ class ReolinkRecordingsCoordinator:
         # Ensure recordings directory exists
         self.recordings_dir = storage_dir / "recordings"
         os.makedirs(self.recordings_dir, exist_ok=True)
+        self.archive_root = self.recordings_dir / ARCHIVE_DIRNAME
+        self.archive_index_path = self.archive_root / "index.json"
+        self.archive_index: dict[str, Any] = {}
+        self._refresh_lock = asyncio.Lock()
+        self._update_archive_options()
         
         # Flag to track if we've loaded cached metadata
         self._metadata_loaded = False
@@ -150,8 +162,26 @@ class ReolinkRecordingsCoordinator:
         # Event listener unsubscribers
         self._event_unsubscribers = []
 
+    def _update_archive_options(self):
+        options = self.entry.options if self.entry else {}
+        self.archive_enabled = options.get(CONF_ARCHIVE_ENABLED, DEFAULT_ARCHIVE_ENABLED)
+        self.retention_days = int(options.get(CONF_RETENTION_DAYS, DEFAULT_RETENTION_DAYS))
+
+    def archive_clips_for(self, name: str) -> list[dict[str, Any]]:
+        """Read the latest complete index, without disk access from entity properties."""
+        return self.archive_index.get("cameras", {}).get(camera_slug(name), {}).get("clips", [])
+
+    async def _refresh_archive(self):
+        try:
+            self.archive_index = await self.hass.async_add_executor_job(
+                refresh_index, self.archive_root, self.archive_enabled, self.retention_days, dt_util.now()
+            )
+        except (OSError, ValueError) as err:
+            _LOGGER.warning("Could not update recording archive: %s", err)
+
     def _update_config_from_options(self):
         """Update configuration values from entry options."""
+        self._update_archive_options()
         if self.entry and CONF_ENABLE_CACHING in self.entry.options:
             old_value = self.enable_caching
             self.enable_caching = self.entry.options[CONF_ENABLE_CACHING]
@@ -182,7 +212,11 @@ class ReolinkRecordingsCoordinator:
                 _LOGGER.debug(f"Updated upload delay: {self.upload_delay} seconds")
     
     async def async_refresh(self, *_):
-        """Refresh data from Reolink cameras."""
+        """Serialize scheduled, manual and motion-driven discoveries."""
+        async with self._refresh_lock:
+            return await self._refresh_all()
+
+    async def _refresh_all(self):
         _LOGGER.info("Fetching latest Reolink recordings")
         
         # Update configuration from latest options
@@ -237,6 +271,7 @@ class ReolinkRecordingsCoordinator:
             return True
         
         except Exception as ex:
+            await self._refresh_archive()
             _LOGGER.error("Error refreshing Reolink recordings: %s", ex)
             return False
 
@@ -324,7 +359,7 @@ class ReolinkRecordingsCoordinator:
             names_to_try.append(self.camera_index_map[camera_data["camera_index"]])
             
         for name in names_to_try:
-            slug = name.lower().replace(" ", "_")
+            slug = camera_slug(name)
             video_path = self.recordings_dir / f"{slug}_latest.mp4"
             gif_path = self.recordings_dir / f"{slug}_latest.gif"
             jpg_path = self.recordings_dir / f"{slug}_latest.jpg"
@@ -352,7 +387,7 @@ class ReolinkRecordingsCoordinator:
                 # We do a loose check because "front door" vs "Front Door"
                 is_known = False
                 for known_name in known_cameras_lower:
-                    if known_name.replace(" ", "_") == name_part.replace(" ", "_"):
+                    if camera_slug(known_name) == camera_slug(name_part):
                         is_known = True
                         break
                 
@@ -607,7 +642,7 @@ class ReolinkRecordingsCoordinator:
         
         # Create a unique identifier for this recording
         # This will be used to determine if we already have this recording
-        recording_id = f"{camera_index}_{timestamp}_{recording_duration}_{latest_recording.get('duration', 'Unknown')}"
+        recording_id = f"{camera_index}_{latest_date['title']}_{timestamp}_{recording_duration}_{latest_recording.get('duration', 'Unknown')}"
         
         # Return the recording details
         return {
@@ -624,6 +659,7 @@ class ReolinkRecordingsCoordinator:
 
     async def _download_recordings(self, cameras_data: list[dict[str, Any]]):
         """Download recordings for each camera."""
+        updates = []
         token = await self._get_auth_token()
         headers = {"Authorization": f"Bearer {token}"}
         
@@ -654,8 +690,8 @@ class ReolinkRecordingsCoordinator:
             cached_recording = self.recording_cache.get(consistent_camera_name)
 
             # Fixed slug for filename consistency
-            camera_slug = consistent_camera_name.lower().replace(" ", "_")
-            expected_video_path = self.recordings_dir / f"{camera_slug}_latest.mp4"
+            slug = camera_slug(consistent_camera_name)
+            expected_video_path = self.recordings_dir / f"{slug}_latest.mp4"
 
             # Cache hits only count when the file they describe is still on disk.
             # A metadata entry can outlive its mp4 (manual cleanup, storage pruning,
@@ -666,12 +702,12 @@ class ReolinkRecordingsCoordinator:
                 and recording_id == cached_recording["recording_id"]
                 and _recording_file_is_usable(expected_video_path)
             ):
-                if self.enable_caching:
+                if self.enable_caching and (not self.archive_enabled or cached_recording.get("archived")):
                     _LOGGER.info(f"Skipping download for {camera_name} - already have the same recording (ID: {recording_id})")
 
                     video_path = expected_video_path
-                    gif_path = self.recordings_dir / f"{camera_slug}_latest.gif"
-                    jpg_path = self.recordings_dir / f"{camera_slug}_latest.jpg"
+                    gif_path = self.recordings_dir / f"{slug}_latest.gif"
+                    jpg_path = self.recordings_dir / f"{slug}_latest.jpg"
                     
                     # Update video path if file exists
                     if video_path.exists():
@@ -703,23 +739,6 @@ class ReolinkRecordingsCoordinator:
                     f"{expected_video_path.name} is missing from disk - re-downloading"
                 )
             
-            # Create a fixed filename for the latest recording from this camera
-            filename = f"{consistent_camera_name.replace(' ', '_').lower()}_latest.mp4"
-            
-            # Full path for the recording
-            dest_path = self.recordings_dir / filename
-            
-            # Always overwrite the previous file with the latest recording
-            # We'll remove the old file first if it exists to avoid any potential issues
-            if dest_path.exists():
-                try:
-                    os.remove(dest_path)
-                    _LOGGER.debug(f"Removed previous recording file: {filename}")
-                except Exception as e:
-                    _LOGGER.error(f"Error removing old file {dest_path}: {e}")
-                    
-            _LOGGER.info(f"Downloading recording for camera '{consistent_camera_name}' (index: {camera_data.get('camera_index', 'unknown')}) to {filename}")
-            
             # Get the media content ID
             media_id = camera_data.get("media_content_id")
             if not media_id:
@@ -742,71 +761,28 @@ class ReolinkRecordingsCoordinator:
                     )
                     url = self._proxy_url(media_id)
 
-                # Now download the file
-                await self._download_file(url, headers, dest_path)
-
-                # Guard against a playlist/fragment being saved as the video: if the
-                # file is not a real mp4, ffmpeg and the dashboard link both break.
-                if dest_path.exists() and dest_path.stat().st_size < MIN_RECORDING_BYTES:
-                    raise RuntimeError(
-                        f"Downloaded recording is only {dest_path.stat().st_size} bytes"
+                dest_path = expected_video_path
+                archived = self._archive_target(slug, camera_data) if self.archive_enabled else None
+                with TemporaryDirectory(dir=self.recordings_dir) as folder:
+                    incoming = Path(folder) / f"{slug}_incoming.mp4"
+                    await self._download_file(url, headers, incoming)
+                    await self.hass.async_add_executor_job(
+                        commit_file, incoming, dest_path, archived, MIN_RECORDING_BYTES
                     )
+                    for name in (camera_name, consistent_camera_name):
+                        self.recording_paths[name] = str(dest_path)
+                    if recording_id:
+                        self.recording_cache[consistent_camera_name] = {
+                            "recording_id": recording_id,
+                            "timestamp": camera_data.get("timestamp"),
+                            "event_type": camera_data.get("event_type"),
+                            "duration": camera_data.get("duration"),
+                            "path": str(dest_path),
+                            "archived": archived is not None,
+                        }
+                    await self._publish_previews(incoming, dest_path, archived, camera_name, consistent_camera_name)
 
-                # Record the video path in our mapping
-                # Store using both original and consistent camera names for reliability
-                self.recording_paths[camera_name] = str(dest_path)
-                if camera_name != consistent_camera_name:
-                    self.recording_paths[consistent_camera_name] = str(dest_path)
-                    _LOGGER.debug(f"Added additional mapping for consistent camera name '{consistent_camera_name}'")
-                
-                # Store the recording metadata in our cache
-                if recording_id:
-                    self.recording_cache[consistent_camera_name] = {
-                        "recording_id": recording_id,
-                        "timestamp": camera_data.get("timestamp"),
-                        "event_type": camera_data.get("event_type"),
-                        "duration": camera_data.get("duration"),
-                        "path": str(dest_path)
-                    }
-
-                # Generate snapshots based on selected format
-                try:
-                    # Use the consistent camera name for snapshot filenames
-                    camera_slug = consistent_camera_name.lower().replace(" ", "_")
-                    
-                    # Create snapshots based on configured format
-                    if self.snapshot_format in [SNAPSHOT_FORMAT_GIF, SNAPSHOT_FORMAT_BOTH]:
-                        gif_path = self.recordings_dir / f"{camera_slug}_latest.gif"
-                        await self._generate_gif_snapshot(dest_path, gif_path)
-                        if gif_path.exists():
-                            # Store using original camera name for backward compatibility
-                            self.snapshot_paths[camera_name] = str(gif_path)
-                            self.snapshot_paths[consistent_camera_name] = str(gif_path)
-                            _LOGGER.debug(f"Generated animated GIF for {consistent_camera_name} at {gif_path}")
-                    
-                    if self.snapshot_format in [SNAPSHOT_FORMAT_JPG, SNAPSHOT_FORMAT_BOTH]:
-                        jpg_path = self.recordings_dir / f"{camera_slug}_latest.jpg"
-                        await self._generate_jpg_snapshot(dest_path, jpg_path)
-                        if jpg_path.exists():
-                            # Store using original camera name for backward compatibility
-                            self.jpg_snapshot_paths[camera_name] = str(jpg_path)
-                            self.jpg_snapshot_paths[consistent_camera_name] = str(jpg_path)
-                            _LOGGER.debug(f"Generated JPG snapshot for {consistent_camera_name} at {jpg_path}")
-                except Exception as snap_err:
-                    _LOGGER.warning(f"Could not generate snapshot(s) for {camera_name}: {snap_err}")
-
-                _LOGGER.info(f"Downloaded recording for {camera_name} to {dest_path}")
-                
-                # Fire event for device triggers
-                self._fire_recording_event(
-                    camera_name=consistent_camera_name,
-                    event_type=camera_data.get("event_type", "unknown"),
-                    date=camera_data.get("date"),
-                    timestamp=camera_data.get("timestamp"),
-                    duration=camera_data.get("duration"),
-                    recording_id=recording_id,
-                    file_name=dest_path.name,
-                )
+                updates.append((consistent_camera_name, camera_data, dest_path.name))
                 
             except asyncio.CancelledError:
                 _LOGGER.warning(f"Download cancelled for {camera_name} - this can happen during Home Assistant shutdown or network timeouts")
@@ -814,6 +790,49 @@ class ReolinkRecordingsCoordinator:
                 continue
             except Exception as e:
                 _LOGGER.error(f"Error downloading recording for {camera_name}: {e}")
+
+        # Event consumers must see the committed index, including on motion refreshes.
+        await self._refresh_archive()
+        for name, data, filename in updates:
+            self._fire_recording_event(
+                name, data.get("event_type", "unknown"), data.get("date"), data.get("timestamp"),
+                data.get("duration"), data.get("recording_id"), filename,
+            )
+
+    def _archive_target(self, slug: str, data: dict[str, Any]) -> Path | None:
+        try:
+            stem = archive_clip_stem(
+                data.get("date") or "", data.get("timestamp") or "", data.get("event_type"),
+                data.get("recording_id") or data["media_content_id"],
+            )
+        except ValueError:
+            _LOGGER.warning("Invalid hub timestamp for %s; updating latest only", slug)
+            return None
+        stamp = clip_datetime_from_stem(stem)
+        if stamp and abs(dt_util.now().replace(tzinfo=None) - stamp) > timedelta(days=1):
+            _LOGGER.warning("Recording time %s for %s differs from HA by over a day; check hub clock", stamp, slug)
+        return self.archive_root / slug / f"{stem}.mp4"
+
+    async def _publish_previews(self, incoming: Path, video: Path, archived: Path | None, name: str, alias: str):
+        """Always render into a fresh inode, even with archiving disabled."""
+        for fmt, generate, paths in (
+            (SNAPSHOT_FORMAT_GIF, self._generate_gif_snapshot, self.snapshot_paths),
+            (SNAPSHOT_FORMAT_JPG, self._generate_jpg_snapshot, self.jpg_snapshot_paths),
+        ):
+            if self.snapshot_format not in (fmt, SNAPSHOT_FORMAT_BOTH):
+                continue
+            latest = video.with_suffix(f".{fmt}")
+            preview = archived.with_suffix(f".{fmt}") if archived else None
+            try:
+                if preview and not preview.is_symlink() and preview.is_file() and preview.stat().st_size:
+                    await self.hass.async_add_executor_job(link_or_copy, preview, latest)
+                else:
+                    temp = incoming.with_suffix(f".{fmt}")
+                    await generate(video, temp)
+                    await self.hass.async_add_executor_job(commit_file, temp, latest, preview, 1)
+                paths[name] = paths[alias] = str(latest)
+            except Exception as err:
+                _LOGGER.warning("Could not generate %s preview for %s: %s", fmt, name, err)
 
     async def _get_auth_token(self) -> str:
         """Return the configured long-lived access token."""
@@ -1439,6 +1458,11 @@ class ReolinkRecordingsCoordinator:
     
     async def _discover_and_download_camera(self, target_camera_name: str):
         """Discover and download recordings for a specific camera."""
+        async with self._refresh_lock:
+            self._update_archive_options()
+            await self._refresh_camera(target_camera_name)
+
+    async def _refresh_camera(self, target_camera_name: str):
         try:
             # Get bearer token for API access
             token = await self._get_auth_token()

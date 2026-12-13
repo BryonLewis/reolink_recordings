@@ -27,7 +27,13 @@
           "enable_caching": "Enable caching",
           "resolution_preference": "Resolution preference",
           "enable_event_driven": "Enable event-driven discovery",
-          "upload_delay": "Upload delay after motion (seconds)"
+          "upload_delay": "Upload delay after motion (seconds)",
+          "archive_enabled": "Keep an archive of past clips",
+          "retention_days": "Delete archived clips after (days)"
+        },
+        "data_description": {
+          "archive_enabled": "Turning this off stops archiving and automatic deletion without removing existing clips.",
+          "retention_days": "Choose 1 to 30 days. The latest recording is always kept."
         }
       },
       "motion_sensors": {
