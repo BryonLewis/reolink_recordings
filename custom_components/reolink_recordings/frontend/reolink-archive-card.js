@@ -209,6 +209,16 @@
         this._select("All events", events, this._event, value => this._event = value);
       }
       if (!clips.length) this._list.append(el("p", "No matching recordings."));
+      // One tile per event: a clip archived twice (a re-download before event-keyed
+      // naming) keeps the largest copy, matching what the coordinator now stores.
+      const unique = new Map();
+      for (const clip of clips) {
+        const key = `${clip.name}|${clip.date}|${clip.time}|${clip.event}`;
+        const kept = unique.get(key);
+        if (!kept || (clip.size || 0) > (kept.size || 0)) unique.set(key, clip);
+      }
+      clips.length = 0;
+      clips.push(...unique.values());
       clips.sort((a, b) => `${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`));
       let day, grid;
       for (const clip of clips) {
