@@ -14,6 +14,7 @@ _LOGGER = logging.getLogger(__name__)
 CARD_FILES = (
     "reolink-recording-card.js",
     "reolink-summary-card.js",
+    "reolink-archive-card.js",
 )
 
 

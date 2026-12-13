@@ -220,7 +220,10 @@ class ReolinkRecordingSensor(CoordinatorEntity, SensorEntity):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return entity specific state attributes."""
-        attributes = {}
+        attributes: dict[str, Any] = {
+            "archive_count": len(self.coordinator.archive_clips_for(self.camera_name)),
+            "archive_retention_days": self.coordinator.retention_days,
+        }
         now = datetime.now()
         timestamp = now.strftime("%s")  # Unix timestamp for cache busting
         
