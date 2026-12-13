@@ -28,7 +28,7 @@ class TestArchive(unittest.TestCase):
 
     def video(self, age):
         day = (NOW - timedelta(days=age)).strftime("%Y/%m/%d")
-        stem = archive.archive_clip_stem(day, "10:02:12", "Motion Alert", "abc")
+        stem = archive.archive_clip_stem(day, "10:02:12", "Motion Alert")
         return self.root / "beach_camera" / f"{stem}.mp4"
 
     def test_retention_and_index(self):
@@ -48,7 +48,7 @@ class TestArchive(unittest.TestCase):
         clips = index["cameras"]["beach_camera"]["clips"]
         self.assertEqual([item["id"] for item in clips], [self.video(0).stem, self.video(7).stem])
         self.assertEqual(clips[0]["event_type"], "Motion Alert")
-        self.assertEqual(clips[0]["id"], "2026-12-13_10-02-12_motion_alert_a9993e")
+        self.assertEqual(clips[0]["id"], "2026-12-13_10-02-12_motion_alert_899083")
         self.assertFalse(list(old.parent.glob(old.stem + ".*")))
         self.assertEqual(self.latest.read_bytes(), b"clip")
 
@@ -91,4 +91,53 @@ class TestArchive(unittest.TestCase):
         self.assertEqual(archive.refresh_index(self.root, True, 1, NOW)["total_clips"], 0)
         self.assertTrue(unknown.exists() and external.exists())
         with self.assertRaises(ValueError):
-            archive.archive_clip_stem("../", "12:10:00", "Motion", "id")
+            archive.archive_clip_stem("../", "12:10:00", "Motion")
+
+    def test_stem_is_stable_for_one_event(self):
+        # The hub re-reports a clip's duration while writing it; that must not rename it.
+        self.assertEqual(
+            archive.archive_clip_stem("2026/12/13", "12:21:23", "Vehicle"),
+            archive.archive_clip_stem("2026-12-13", "12:21:23", "Vehicle"),
+        )
+        self.assertEqual(
+            archive.clip_identity(archive.archive_clip_stem("2026/12/13", "12:21:23", "Vehicle")),
+            "2026-12-13_12-21-23_vehicle",
+        )
+        self.assertNotEqual(
+            archive.archive_clip_stem("2026/12/13", "12:21:23", "Vehicle"),
+            archive.archive_clip_stem("2026/12/13", "12:21:23", "Motion"),
+        )
+
+    def test_refresh_compacts_duplicates_keeping_the_largest(self):
+        folder = self.video(0).parent
+        folder.mkdir(parents=True)
+        # Legacy names: same event archived twice, differing only by digest.
+        partial = folder / "2026-12-13_10-02-12_motion_alert_3a1fbe.mp4"
+        complete = folder / "2026-12-13_10-02-12_motion_alert_78f844.mp4"
+        partial.write_bytes(b"x" * 4)
+        complete.write_bytes(b"y" * 16)
+        for clip in (partial, complete):
+            for suffix in (".gif", ".jpg"):
+                clip.with_suffix(suffix).write_bytes(b"p")
+        index = archive.refresh_index(self.root, True, 7, NOW)
+        self.assertEqual(index["total_clips"], 1)
+        self.assertEqual(index["total_bytes"], 16)
+        clips = index["cameras"]["beach_camera"]["clips"]
+        self.assertEqual([clip["id"] for clip in clips], [complete.stem])
+        self.assertTrue(complete.exists())
+        self.assertFalse(list(folder.glob(partial.stem + ".*")))
+
+    def test_commit_file_supersedes_a_shorter_copy_of_the_same_event(self):
+        self.latest.parent.mkdir(parents=True, exist_ok=True)
+        target = self.video(0)
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"stub")
+        self.incoming.write_bytes(b"complete clip")
+        self.assertTrue(archive.commit_file(self.incoming, self.latest, target, 1, True))
+        self.assertEqual(target.read_bytes(), b"complete clip")
+        self.assertEqual(self.latest.read_bytes(), b"complete clip")
+        # An identical or shorter re-download never churns the stored file.
+        self.incoming.write_bytes(b"clip")
+        self.assertFalse(archive.commit_file(self.incoming, self.latest, target, 1, True))
+        self.assertEqual(target.read_bytes(), b"complete clip")
+

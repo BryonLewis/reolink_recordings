@@ -766,8 +766,8 @@ class ReolinkRecordingsCoordinator:
                 with TemporaryDirectory(dir=self.recordings_dir) as folder:
                     incoming = Path(folder) / f"{slug}_incoming.mp4"
                     await self._download_file(url, headers, incoming)
-                    await self.hass.async_add_executor_job(
-                        commit_file, incoming, dest_path, archived, MIN_RECORDING_BYTES
+                    published = await self.hass.async_add_executor_job(
+                        commit_file, incoming, dest_path, archived, MIN_RECORDING_BYTES, True
                     )
                     for name in (camera_name, consistent_camera_name):
                         self.recording_paths[name] = str(dest_path)
@@ -780,7 +780,8 @@ class ReolinkRecordingsCoordinator:
                             "path": str(dest_path),
                             "archived": archived is not None,
                         }
-                    await self._publish_previews(incoming, dest_path, archived, camera_name, consistent_camera_name)
+                    await self._publish_previews(incoming, dest_path, archived, camera_name, consistent_camera_name,
+                                                 force=published)
 
                 updates.append((consistent_camera_name, camera_data, dest_path.name))
                 
@@ -802,8 +803,7 @@ class ReolinkRecordingsCoordinator:
     def _archive_target(self, slug: str, data: dict[str, Any]) -> Path | None:
         try:
             stem = archive_clip_stem(
-                data.get("date") or "", data.get("timestamp") or "", data.get("event_type"),
-                data.get("recording_id") or data["media_content_id"],
+                data.get("date") or "", data.get("timestamp") or "", data.get("event_type")
             )
         except ValueError:
             _LOGGER.warning("Invalid hub timestamp for %s; updating latest only", slug)
@@ -813,7 +813,8 @@ class ReolinkRecordingsCoordinator:
             _LOGGER.warning("Recording time %s for %s differs from HA by over a day; check hub clock", stamp, slug)
         return self.archive_root / slug / f"{stem}.mp4"
 
-    async def _publish_previews(self, incoming: Path, video: Path, archived: Path | None, name: str, alias: str):
+    async def _publish_previews(self, incoming: Path, video: Path, archived: Path | None, name: str, alias: str,
+                                force: bool = False):
         """Always render into a fresh inode, even with archiving disabled."""
         for fmt, generate, paths in (
             (SNAPSHOT_FORMAT_GIF, self._generate_gif_snapshot, self.snapshot_paths),
@@ -824,7 +825,13 @@ class ReolinkRecordingsCoordinator:
             latest = video.with_suffix(f".{fmt}")
             preview = archived.with_suffix(f".{fmt}") if archived else None
             try:
-                if preview and not preview.is_symlink() and preview.is_file() and preview.stat().st_size:
+                if (
+                    preview
+                    and not force
+                    and not preview.is_symlink()
+                    and preview.is_file()
+                    and preview.stat().st_size
+                ):
                     await self.hass.async_add_executor_job(link_or_copy, preview, latest)
                 else:
                     temp = incoming.with_suffix(f".{fmt}")
