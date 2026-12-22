@@ -39,6 +39,7 @@ class TestCoordinator(unittest.IsolatedAsyncioTestCase):
                 "homeassistant.core",
                 "homeassistant.helpers.aiohttp_client",
                 "homeassistant.util",
+                "homeassistant.util.ssl",
             )
         }
         modules[package.__name__] = package
@@ -50,6 +51,18 @@ class TestCoordinator(unittest.IsolatedAsyncioTestCase):
         entry = SimpleNamespace(options={"snapshot_format": "both"})
         coord = mod.ReolinkRecordingsCoordinator(hass, "entry", "host", "", root, entry)
         return mod, coord
+
+    def test_remote_and_local_websocket_contexts(self):
+        mod, coord = self.make_coordinator()
+        coord.host = "https://remote.example:8123/"
+        coord._connect_websocket()
+        mod.websockets.connect.assert_called_once_with(
+            "wss://remote.example:8123/api/websocket", ssl=mod.get_default_context.return_value
+        )
+        coord.host = "http://homeassistant:80"
+        coord._connect_websocket()
+        mod.websockets.connect.assert_called_with("ws://homeassistant:80/api/websocket")
+        mod.get_default_context.assert_called_once_with()
 
     async def test_motion_replacement_survives_old_task_cleanup(self):
         _, coord = self.make_coordinator()
