@@ -157,7 +157,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Register authenticated media API + frontend resources
     async_setup_http(hass)
-    setup_frontend(hass)
+    await hass.async_add_executor_job(setup_frontend, hass)
 
     # Register services (once)
     await register_services(hass)

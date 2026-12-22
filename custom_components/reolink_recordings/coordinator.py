@@ -5,11 +5,7 @@ import json
 import logging
 import os
 from pathlib import Path
-import re
-from tempfile import TemporaryDirectory
-import time
 from typing import Any
-from urllib.parse import urljoin
 
 import websockets
 
@@ -41,9 +37,9 @@ from .const import (
     SNAPSHOT_FORMAT_GIF,
     SNAPSHOT_FORMAT_JPG,
 )
+from .downloads import download_file, staging_directory
 
 _LOGGER = logging.getLogger(__name__)
-CHUNK_SIZE = 4 * 1024 * 1024  # 4 MiB
 MIN_RECORDING_BYTES = 1024  # anything smaller is a playlist or error page, not a video
 _REDACTED = "***REDACTED***"
 _SENSITIVE_KEYS = frozenset({"access_token", "Authorization", "authorization"})
@@ -763,9 +759,9 @@ class ReolinkRecordingsCoordinator:
 
                 dest_path = expected_video_path
                 archived = self._archive_target(slug, camera_data) if self.archive_enabled else None
-                with TemporaryDirectory(dir=self.recordings_dir) as folder:
-                    incoming = Path(folder) / f"{slug}_incoming.mp4"
-                    await self._download_file(url, headers, incoming)
+                async with staging_directory(self.hass, self.recordings_dir) as folder:
+                    incoming = folder / f"{slug}_incoming.mp4"
+                    await download_file(self.hass, self.session, url, headers, incoming)
                     published = await self.hass.async_add_executor_job(
                         commit_file, incoming, dest_path, archived, MIN_RECORDING_BYTES, True
                     )
@@ -1020,125 +1016,6 @@ class ReolinkRecordingsCoordinator:
         if proc.returncode != 0:
             raise RuntimeError("ffmpeg failed to generate JPG snapshot")
 
-    async def _assemble_hls(
-        self, playlist_url: str, headers: dict[str, str], dest_path: Path
-    ) -> int:
-        """Download an HLS playlist's fMP4 init section and segments into one mp4.
-
-        Home Assistant's Reolink media source now hands back an HLS playlist for a
-        recording instead of the file itself. Concatenating the init section with
-        its media segments produces the original fragmented MP4, which keeps the
-        snapshot step (ffmpeg) and the dashboard's video link working.
-        """
-        async with self.session.get(playlist_url, headers=headers) as response:
-            response.raise_for_status()
-            playlist = await response.text()
-
-        if "#EXT-X-KEY" in playlist:
-            raise RuntimeError("HLS playlist is encrypted; cannot assemble the recording")
-
-        base_url = playlist_url.split("?")[0].rsplit("/", 1)[0] + "/"
-        init_uri = None
-        segments: list[str] = []
-        for line in playlist.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            if line.startswith("#EXT-X-MAP:"):
-                match = re.search(r'URI="([^"]+)"', line)
-                if match:
-                    init_uri = match.group(1)
-                continue
-            if line.startswith("#"):
-                continue
-            segments.append(line)
-
-        if not segments:
-            raise RuntimeError("HLS playlist contains no media segments")
-
-        uris = [init_uri] if init_uri else []
-        uris.extend(segments)
-
-        file_size = 0
-        with open(dest_path, "wb") as handle:
-            for uri in uris:
-                segment_url = urljoin(base_url, uri)
-                async with self.session.get(segment_url, headers=headers) as response:
-                    response.raise_for_status()
-                    async for chunk in response.content.iter_chunked(CHUNK_SIZE):
-                        if chunk:
-                            file_size += len(chunk)
-                            handle.write(chunk)
-
-        if file_size == 0:
-            raise RuntimeError("HLS download produced an empty file")
-        return file_size
-
-    async def _download_file(self, url: str, headers: dict[str, str], dest_path: Path):
-        """Download a file from a URL and save it to the destination path."""
-        # Ensure the directory exists
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
-        
-        _LOGGER.debug(f"Downloading file from URL: {url}")
-        _LOGGER.debug("Headers: %s", _redact_for_log(headers))
-        _LOGGER.debug(f"Destination path: {dest_path}")
-        
-        start_time = time.time()
-        file_size = 0
-        
-        try:
-            # HA's Reolink media source resolves a recording to an HLS playlist
-            # (/api/reolink/hls/.../playlist.m3u8) rather than the raw mp4. Writing
-            # that response to a .mp4 leaves a text playlist behind, so assemble
-            # the fMP4 init section plus its segments instead.
-            if ".m3u8" in url.split("?")[0].lower():
-                file_size = await self._assemble_hls(url, headers, dest_path)
-                download_time = time.time() - start_time
-                _LOGGER.debug(
-                    f"Assembled HLS recording: {file_size} bytes in {download_time:.2f} seconds"
-                )
-                return
-
-            async with self.session.get(url, headers=headers) as response:
-                response.raise_for_status()
-                _LOGGER.debug(f"Download response status: {response.status}")
-                content_type = (response.headers.get("content-type") or "").lower()
-                if "mpegurl" in content_type:
-                    raise RuntimeError(
-                        "Media endpoint returned an HLS playlist; resolve the recording first"
-                    )
-                
-                with open(dest_path, "wb") as f:
-                    async for chunk in response.content.iter_chunked(CHUNK_SIZE):
-                        if chunk:
-                            chunk_size = len(chunk)
-                            file_size += chunk_size
-                            f.write(chunk)
-            
-            download_time = time.time() - start_time
-            _LOGGER.debug(f"Download completed: {file_size} bytes in {download_time:.2f} seconds ({file_size/download_time/1024:.2f} KB/s)")
-        except asyncio.CancelledError:
-            _LOGGER.warning(f"Download cancelled for {dest_path} - this can happen during Home Assistant shutdown or network timeouts")
-            # Clean up partial file if it exists
-            if os.path.exists(dest_path):
-                try:
-                    os.remove(dest_path)
-                    _LOGGER.debug(f"Cleaned up partial download file: {dest_path}")
-                except OSError as cleanup_error:
-                    _LOGGER.debug(f"Could not clean up partial file {dest_path}: {cleanup_error}")
-            # Re-raise the CancelledError so the caller knows the operation was cancelled
-            raise
-        except Exception as e:
-            _LOGGER.error(f"Download failed: {e!s}")
-            # Clean up partial file if it exists
-            if os.path.exists(dest_path):
-                try:
-                    os.remove(dest_path)
-                    _LOGGER.debug(f"Cleaned up partial download file after error: {dest_path}")
-                except OSError as cleanup_error:
-                    _LOGGER.debug(f"Could not clean up partial file {dest_path}: {cleanup_error}")
-            raise
-    
     async def _save_metadata(self):
         """Save metadata about the recordings."""
         metadata_file = self.metadata_dir / "recordings.json"
