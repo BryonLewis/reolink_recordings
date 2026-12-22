@@ -178,7 +178,8 @@ def refresh_index(root: Path, enabled: bool, days: int, now: datetime) -> dict[s
             )
         if kept:
             # A superseded entry may already have been appended before its twin won.
-            clips = [clip for clip in clips if clip["id"] in {video.stem for video, _ in kept.values()}]
+            kept_ids = {video.stem for video, _ in kept.values()}
+            clips = [clip for clip in clips if clip["id"] in kept_ids]
             clips.sort(key=lambda clip: clip["iso"], reverse=True)
             count += len(clips)
             size += sum(clip["size"] for clip in clips)

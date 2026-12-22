@@ -109,10 +109,14 @@ class TestArchive(unittest.TestCase):
         )
 
     def test_refresh_compacts_duplicates_keeping_the_largest(self):
+        self.check_compaction("3a1fbe")
+        self.check_compaction("fa1fbe")
+
+    def check_compaction(self, digest):
         folder = self.video(0).parent
-        folder.mkdir(parents=True)
-        # Legacy names: same event archived twice, differing only by digest.
-        partial = folder / "2026-12-13_10-02-12_motion_alert_3a1fbe.mp4"
+        folder.mkdir(parents=True, exist_ok=True)
+        # Exercise both orders of arrival for a legacy duplicate.
+        partial = folder / f"2026-12-13_10-02-12_motion_alert_{digest}.mp4"
         complete = folder / "2026-12-13_10-02-12_motion_alert_78f844.mp4"
         partial.write_bytes(b"x" * 4)
         complete.write_bytes(b"y" * 16)
