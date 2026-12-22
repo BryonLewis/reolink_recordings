@@ -19,6 +19,7 @@ except ImportError:
 from .const import (
     CONF_SNAPSHOT_FORMAT,
     DATA_COORDINATOR,
+    DATA_HUB_ID,
     DEFAULT_SNAPSHOT_FORMAT,
     DOMAIN,
     SNAPSHOT_FORMAT_BOTH,
@@ -36,7 +37,8 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Reolink Recording sensors."""
-    coordinator = hass.data[DOMAIN][config_entry.entry_id][DATA_COORDINATOR]
+    entry_data = hass.data[DOMAIN][config_entry.entry_id]
+    coordinator = entry_data[DATA_COORDINATOR]
 
     # We already have fresh data from __init__.py, so no need to refresh again
     # await coordinator.async_request_refresh()
@@ -57,6 +59,7 @@ async def async_setup_entry(
                             coordinator,
                             camera_name,
                             config_entry.entry_id,
+                            entry_data[DATA_HUB_ID],
                         )
                     )
     
@@ -71,6 +74,7 @@ class ReolinkRecordingSensor(CoordinatorEntity, SensorEntity):
         coordinator: ReolinkRecordingsCoordinator,
         camera_name: str,
         config_entry_id: str,
+        hub_id: str,
     ) -> None:
         """Initialize the sensor."""
         super().__init__(coordinator)
@@ -81,12 +85,17 @@ class ReolinkRecordingSensor(CoordinatorEntity, SensorEntity):
         # Entity properties
         self._attr_name = f"{camera_name} Latest Recording"
         self._attr_unique_id = f"{DOMAIN}_{config_entry_id}_{self._camera_slug}"
+        # Older Home Assistant versions only accept the hub identifier tuple.
+        if "via_device_id" in DeviceInfo.__annotations__:
+            parent = {"via_device_id": hub_id}
+        else:
+            parent = {"via_device": (DOMAIN, config_entry_id)}
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, f"{config_entry_id}_{self._camera_slug}")},
             name=camera_name,
             manufacturer="Reolink",
             model="Camera",
-            via_device=(DOMAIN, config_entry_id),  # This now references the parent device created in __init__.py
+            **parent,
         )
         self._attr_icon = "mdi:video"
         
