@@ -1,7 +1,6 @@
 """Frontend code for Reolink Recordings component."""
 from __future__ import annotations
 
-import concurrent.futures
 import json
 import logging
 from pathlib import Path
@@ -62,12 +61,8 @@ def setup_frontend(hass: HomeAssistant) -> None:
     www_dir = Path(hass.config.path("www"))
     version = _integration_version(component_dir)
 
-    def copy_all() -> None:
-        for filename in CARD_FILES:
-            _sync_card_to_www(component_dir, www_dir, filename)
-
-    with concurrent.futures.ThreadPoolExecutor() as executor:
-        executor.submit(copy_all).result()
+    for filename in CARD_FILES:
+        _sync_card_to_www(component_dir, www_dir, filename)
 
     _LOGGER.debug(
         "Reolink frontend cards synced to www/ (v%s). "

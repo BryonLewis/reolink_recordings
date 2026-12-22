@@ -11,6 +11,22 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 
+def media_response(*chunks, playlist=""):
+    """Simulate an aiohttp response with streamed bytes or an interrupted transfer."""
+    async def stream(_size):
+        for chunk in chunks:
+            if isinstance(chunk, BaseException):
+                raise chunk
+            yield chunk
+
+    response = MagicMock()
+    response.__aenter__.return_value = response
+    response.headers = {}
+    response.text = AsyncMock(return_value=playlist)
+    response.content.iter_chunked.side_effect = stream
+    return response
+
+
 class TestCoordinator(unittest.IsolatedAsyncioTestCase):
     def make_coordinator(self):
         package = ModuleType("_test_coordinator")
@@ -56,11 +72,59 @@ class TestCoordinator(unittest.IsolatedAsyncioTestCase):
         coord.archive_enabled = False
         coord.camera_index_map[0] = "Beach"
         coord._ws_resolve = AsyncMock(return_value="video")
-        coord._download_file = AsyncMock(side_effect=asyncio.CancelledError)
+        coord.session.get.return_value = media_response(b"partial", asyncio.CancelledError())
+        before = set(coord.recordings_dir.iterdir())
         item = {"camera": "Beach", "camera_index": 0, "media_content_id": "video"}
         with self.assertRaises(asyncio.CancelledError):
             await coord._download_recordings([item, item])
-        coord._download_file.assert_awaited_once()
+        coord.session.get.assert_called_once()
+        self.assertEqual(set(coord.recordings_dir.iterdir()), before)
+        coord.hass.bus.async_fire.assert_not_called()
+
+    async def test_hls_assembly(self):
+        mod, coord = self.make_coordinator()
+        base = "https://example.test/media/"
+        url = base + "playlist.m3u8?token=example"
+        playlist = '#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\npart1.m4s\npart2.m4s'
+        coord.session.get.side_effect = [
+            media_response(playlist=playlist), media_response(b"init"),
+            media_response(b"one", b"two"), media_response(b"three"),
+        ]
+        dest = coord.recordings_dir / "incoming.mp4"
+        size = await mod.download_file(coord.hass, coord.session, url, {}, dest)
+        self.assertEqual(dest.read_bytes(), b"initonetwothree")
+        self.assertEqual(size, dest.stat().st_size)
+        self.assertEqual(
+            [call.args[0] for call in coord.session.get.call_args_list],
+            [url, base + "init.mp4", base + "part1.m4s", base + "part2.m4s"],
+        )
+
+    async def test_empty_segment_after_valid_data(self):
+        mod, coord = self.make_coordinator()
+        coord.session.get.side_effect = [
+            media_response(playlist="#EXTM3U\nfirst.m4s\nempty.m4s"),
+            media_response(b"x" * 2048), media_response(),
+        ]
+        dest = coord.recordings_dir / "incoming.mp4"
+        with self.assertRaisesRegex(RuntimeError, "Empty recording"):
+            await mod.download_file(coord.hass, coord.session, "https://example.test/index.m3u8", {}, dest)
+
+    async def test_failed_segment_preserves_latest(self):
+        mod, coord = self.make_coordinator()
+        coord.archive_enabled = False
+        coord.camera_index_map[0] = "Beach"
+        coord._ws_resolve = AsyncMock(return_value="https://example.test/media/playlist.m3u8")
+        coord.session.get.side_effect = [
+            media_response(playlist="#EXTM3U\npart.m4s"),
+            media_response(b"x" * 2048, ConnectionError("stream interrupted")),
+        ]
+        latest = coord.recordings_dir / "beach_latest.mp4"
+        latest.write_bytes(b"previous")
+        item = {"camera": "Beach", "camera_index": 0, "media_content_id": "video"}
+        with self.assertLogs(mod.__name__, level="ERROR") as logs:
+            await coord._download_recordings([item])
+        self.assertIn("stream interrupted", logs.output[0])
+        self.assertEqual(latest.read_bytes(), b"previous")
         coord.hass.bus.async_fire.assert_not_called()
 
     async def test_refresh(self):
@@ -71,7 +135,7 @@ class TestCoordinator(unittest.IsolatedAsyncioTestCase):
         coord.camera_index_map[0] = "Beach Camera"
         coord._get_auth_token = AsyncMock(return_value="")
         coord._ws_resolve = AsyncMock(return_value="")
-        coord._download_file = AsyncMock(side_effect=lambda _, headers, dest: dest.write_bytes(payload))
+        coord.session.get.side_effect = lambda *_args, **_kwargs: media_response(payload)
         coord._generate_gif_snapshot = AsyncMock(side_effect=lambda _, dest: dest.write_bytes(b"gif"))
         coord._generate_jpg_snapshot = AsyncMock(side_effect=lambda _, dest: dest.write_bytes(b"jpg"))
         data = {
