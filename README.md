@@ -28,12 +28,20 @@ Originally created by [@rcourtna](https://github.com/rcourtna); maintained by [@
 
 ## Installation
 
+### HACS installation
+
+1. Open **HACS** in Home Assistant and choose **Custom repositories** from the three-dot menu.
+2. Enter `https://github.com/BryonLewis/reolink_recordings`, select **Integration**, and click **Add**.
+3. Search HACS for **Reolink Recordings**, open it, and select **Download**.
+4. Restart Home Assistant, then follow the [configuration steps](#configuration).
+
+If the repository is already listed in HACS, start at step 3.
+See the [HACS custom repository guide](https://www.hacs.xyz/docs/faq/custom_repositories/) for screenshots.
+
 ### Manual Installation
 1. Download the [repository](https://github.com/BryonLewis/reolink_recordings) as a ZIP file and extract it
 2. Copy the `custom_components/reolink_recordings` folder to your Home Assistant `custom_components` directory
 3. Restart Home Assistant
-
-> **Note:** HACS installation is not yet available for this component. It will be added in a future release.
 
 ## Configuration
 
