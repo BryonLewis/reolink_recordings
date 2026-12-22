@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 
 class TestCoordinator(unittest.IsolatedAsyncioTestCase):
-    async def test_refresh(self):
+    def make_coordinator(self):
         package = ModuleType("_test_coordinator")
         package.__path__ = [str(Path(__file__).resolve().parents[1] / "custom_components" / "reolink_recordings")]
         modules = {
@@ -30,10 +30,43 @@ class TestCoordinator(unittest.IsolatedAsyncioTestCase):
             mod = import_module(f"{package.__name__}.coordinator")
         mod.dt_util.now.return_value = datetime(2026, 12, 13, 12, tzinfo=UTC)
         root = Path(self.enterContext(TemporaryDirectory()))
-        events = []
         hass = SimpleNamespace(async_add_executor_job=asyncio.to_thread, bus=MagicMock())
         entry = SimpleNamespace(options={"snapshot_format": "both"})
         coord = mod.ReolinkRecordingsCoordinator(hass, "entry", "host", "", root, entry)
+        return mod, coord
+
+    async def test_motion_replacement_survives_old_task_cleanup(self):
+        _, coord = self.make_coordinator()
+        coord.upload_delay = 3600
+        coord._discover_and_download_camera = AsyncMock()
+        await coord._schedule_motion_triggered_discovery("Beach", "motion")
+        first = coord._pending_discoveries["Beach"]
+        await asyncio.sleep(0)
+        await coord._schedule_motion_triggered_discovery("Beach", "motion")
+        second = coord._pending_discoveries["Beach"]
+        await first
+        self.assertIs(coord._pending_discoveries.get("Beach"), second)
+        await coord.cleanup()
+        await asyncio.wait_for(second, timeout=1)
+        self.assertFalse(coord._pending_discoveries)
+        coord._discover_and_download_camera.assert_not_awaited()
+
+    async def test_cancelled_download_stops_camera_batch(self):
+        _, coord = self.make_coordinator()
+        coord.archive_enabled = False
+        coord.camera_index_map[0] = "Beach"
+        coord._ws_resolve = AsyncMock(return_value="video")
+        coord._download_file = AsyncMock(side_effect=asyncio.CancelledError)
+        item = {"camera": "Beach", "camera_index": 0, "media_content_id": "video"}
+        with self.assertRaises(asyncio.CancelledError):
+            await coord._download_recordings([item, item])
+        coord._download_file.assert_awaited_once()
+        coord.hass.bus.async_fire.assert_not_called()
+
+    async def test_refresh(self):
+        mod, coord = self.make_coordinator()
+        hass, entry = coord.hass, coord.entry
+        events = []
         hass.bus.async_fire.side_effect = lambda *_: events.append(coord.archive_index["total_clips"])
         coord.camera_index_map[0] = "Beach Camera"
         coord._get_auth_token = AsyncMock(return_value="")

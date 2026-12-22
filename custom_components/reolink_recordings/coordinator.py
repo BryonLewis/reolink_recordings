@@ -784,11 +784,6 @@ class ReolinkRecordingsCoordinator:
                                                  force=published)
 
                 updates.append((consistent_camera_name, camera_data, dest_path.name))
-                
-            except asyncio.CancelledError:
-                _LOGGER.warning(f"Download cancelled for {camera_name} - this can happen during Home Assistant shutdown or network timeouts")
-                # Don't re-raise CancelledError here to allow other cameras to continue processing
-                continue
             except Exception as e:
                 _LOGGER.error(f"Error downloading recording for {camera_name}: {e}")
 
@@ -1459,8 +1454,8 @@ class ReolinkRecordingsCoordinator:
         except Exception as e:
             _LOGGER.error(f"Error in motion-triggered discovery for {camera_name}: {e}")
         finally:
-            # Clean up the pending task
-            if camera_name in self._pending_discoveries:
+            # A replacement may already own this slot when cancellation runs.
+            if self._pending_discoveries.get(camera_name) is asyncio.current_task():
                 del self._pending_discoveries[camera_name]
     
     async def _discover_and_download_camera(self, target_camera_name: str):
