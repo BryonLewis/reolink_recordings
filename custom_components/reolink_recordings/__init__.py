@@ -22,6 +22,7 @@ from .const import (
     CONF_ACCESS_TOKEN,
     CONF_STORAGE_PATH,
     DATA_COORDINATOR,
+    DATA_HUB_ID,
     DEFAULT_SCAN_INTERVAL,
     DEFAULT_STORAGE_PATH,
     DOMAIN,
@@ -136,14 +137,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
     )
 
-    # Store the coordinator
-    hass.data[DOMAIN][entry.entry_id] = {
-        DATA_COORDINATOR: coordinator,
-    }
-
     # Register the parent/hub device
     device_registry = dr.async_get(hass)
-    device_registry.async_get_or_create(
+    hub = device_registry.async_get_or_create(
         config_entry_id=entry.entry_id,
         identifiers={(DOMAIN, entry.entry_id)},
         name="Reolink Recordings Hub",
@@ -151,6 +147,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         model="Recordings Integration",
         sw_version="1.0",
     )
+
+    hass.data[DOMAIN][entry.entry_id] = {
+        DATA_COORDINATOR: coordinator,
+        DATA_HUB_ID: hub.id,
+    }
 
     # Set up all platforms
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)

@@ -39,6 +39,7 @@ DEFAULT_ENABLE_EVENT_DRIVEN = True
 
 # Data keys
 DATA_COORDINATOR = "coordinator"
+DATA_HUB_ID = "hub_id"
 
 # Events
 EVENT_RECORDING_UPDATED = "reolink_recordings_updated"
