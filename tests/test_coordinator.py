@@ -140,6 +140,21 @@ class TestCoordinator(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(latest.read_bytes(), b"previous")
         coord.hass.bus.async_fire.assert_not_called()
 
+    async def test_scan_restores_only_missing_cameras_in_executor(self):
+        mod, coord = self.make_coordinator()
+        coord.hass.async_add_executor_job = AsyncMock(side_effect=asyncio.to_thread)
+        root = coord.recordings_dir
+        for file in ("front_door_latest.mp4", "side_gate_latest.mp4", "side_gate_latest.gif"):
+            (root / file).write_bytes(b"data")
+        cameras = [{"camera": "Front-Door"}]
+        await coord._scan_existing_files(cameras)
+        coord.hass.async_add_executor_job.assert_awaited_once_with(mod._scan_latest, root, {"front_door"})
+        self.assertEqual([item["camera"] for item in cameras], ["Front-Door", "Side Gate"])
+        self.assertTrue(cameras[1]["restored"])
+        self.assertEqual(coord.recording_paths["Side Gate"], str(root / "side_gate_latest.mp4"))
+        self.assertEqual(coord.snapshot_paths["Side Gate"], str(root / "side_gate_latest.gif"))
+        self.assertFalse(coord.jpg_snapshot_paths)
+
     async def test_refresh(self):
         mod, coord = self.make_coordinator()
         hass, entry = coord.hass, coord.entry
