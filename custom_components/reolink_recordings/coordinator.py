@@ -13,6 +13,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.util import dt as dt_util
+from homeassistant.util.ssl import get_default_context
 
 from .archive import archive_clip_stem, camera_slug, clip_datetime_from_stem, commit_file, link_or_copy, refresh_index
 from .const import (
@@ -849,27 +850,21 @@ class ReolinkRecordingsCoordinator:
         # Always use direct WebSocket API
         return await self._browse_via_websocket_api(media_content_id, token)
         
-    # _browse_via_media_player method removed - always using direct Media Source API
-    
+    def _connect_websocket(self):
+        """Reuse Home Assistant's verified TLS context for remote media sources."""
+        host = self.host.rstrip("/")
+        if host.startswith("https://"):
+            return websockets.connect(f"wss://{host[8:]}/api/websocket", ssl=get_default_context())
+        return websockets.connect(f"ws://{host.removeprefix('http://')}/api/websocket")
+
     async def _browse_via_websocket_api(self, media_content_id: str, token: str) -> dict[str, Any]:
         """Browse media using direct WebSocket API calls to the media source."""
         _LOGGER.debug(f"Using direct Media Source API for {media_content_id}")
         
         websocket = None
         try:
-            # Get an authenticated websocket connection
-            # Properly construct WebSocket URL from host
-            if self.host.startswith("http://"):
-                websocket_url = f"ws://{self.host[7:]}/api/websocket"
-            elif self.host.startswith("https://"):
-                websocket_url = f"wss://{self.host[8:]}/api/websocket"
-            else:
-                websocket_url = f"ws://{self.host}/api/websocket"
-                
-            _LOGGER.debug(f"Connecting to WebSocket at {websocket_url}")
-            # Use library defaults: verified TLS for wss://, no SSL for ws://
-            websocket = await websockets.connect(websocket_url)
-            
+            websocket = await self._connect_websocket()
+
             # WebSocket handshake - receive initial auth required message
             auth_required = await websocket.recv()
             auth_required_data = json.loads(auth_required)
@@ -917,11 +912,7 @@ class ReolinkRecordingsCoordinator:
 
     async def _ws_resolve(self, media_id: str, token: str) -> str:
         """Use the WebSocket API to resolve a media_content_id to a proxy URL."""
-        ws_url = f"{self.host}/api/websocket".replace("http", "ws", 1)
-        
-        _LOGGER.debug(f"WebSocket connecting to {ws_url}")
-        
-        async with websockets.connect(ws_url) as websocket:
+        async with self._connect_websocket() as websocket:
             auth_msg = await websocket.recv()  # hello message
             _LOGGER.debug(f"WebSocket hello message: {auth_msg}")
             
