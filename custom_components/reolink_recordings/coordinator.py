@@ -45,6 +45,22 @@ _REDACTED = "***REDACTED***"
 _SENSITIVE_KEYS = frozenset({"access_token", "Authorization", "authorization"})
 
 
+def _scan_latest(root: Path, known: set[str]) -> list[tuple[Path, float, Path | None, Path | None]]:
+    """Collect orphaned videos and their previews in an executor worker."""
+    found = []
+    for video in root.glob("*_latest.mp4"):
+        slug = video.stem.removesuffix("_latest")
+        if not slug.strip("_") or camera_slug(slug) in known or video.is_symlink() or not video.is_file():
+            continue
+        try:
+            mtime = video.stat().st_mtime
+        except FileNotFoundError:
+            continue
+        gif, jpg = video.with_suffix(".gif"), video.with_suffix(".jpg")
+        found.append((video, mtime, gif if gif.is_file() else None, jpg if jpg.is_file() else None))
+    return found
+
+
 def _recording_file_is_usable(path: Path) -> bool:
     """Return True when the path holds a plausible recording, not a stub/playlist."""
     try:
@@ -368,49 +384,31 @@ class ReolinkRecordingsCoordinator:
                 self.jpg_snapshot_paths[name] = str(jpg_path)
 
     async def _scan_existing_files(self, cameras_data: list[dict[str, Any]]):
-        """Scan directory for existing files that might be missing from metadata."""
-        # Get list of known cameras in current data
-        known_cameras_lower = {c.get("camera", "").lower(): c for c in cameras_data}
-        
-        # Scan recordings directory
+        """Restore missing cameras without blocking the event loop on directory I/O."""
+        known = {camera_slug(item.get("camera", "")) for item in cameras_data}
         try:
-            for file_path in self.recordings_dir.glob("*_latest.mp4"):
-                # Parse filename: "front_door_latest.mp4" -> "front door"
-                filename = file_path.name
-                name_part = filename.replace("_latest.mp4", "").replace("_", " ")
-                
-                # Check if this camera is already known
-                # We do a loose check because "front door" vs "Front Door"
-                is_known = False
-                for known_name in known_cameras_lower:
-                    if camera_slug(known_name) == camera_slug(name_part):
-                        is_known = True
-                        break
-                
-                if not is_known:
-                    _LOGGER.info(f"Found orphaned recording file for '{name_part}', restoring to sensor data")
-                    
-                    # Create a minimal data entry
-                    stat = file_path.stat()
-                    mod_time = datetime.fromtimestamp(stat.st_mtime)
-                    
-                    # Proper title case: "first landing" -> "First Landing" (not "First_Landing")
-                    camera_title = " ".join(word.capitalize() for word in name_part.split())
-                    restored_data = {
-                        "camera": camera_title,
-                        "timestamp": mod_time.strftime("%H:%M:%S"),
-                        "date": mod_time.strftime("%Y/%m/%d"),
-                        "event_type": "Restored file",
-                        "duration": "Unknown",
-                        "recording_id": f"restored_{int(stat.st_mtime)}",
-                        "restored": True
-                    }
-                    
-                    cameras_data.append(restored_data)
-                    self._ensure_paths_for_camera(restored_data)
-                    
-        except Exception as e:
-            _LOGGER.error(f"Error scanning existing files: {e}")
+            found = await self.hass.async_add_executor_job(_scan_latest, self.recordings_dir, known)
+        except OSError as err:
+            _LOGGER.error("Error scanning existing files: %s", err)
+            return
+
+        for video, mtime, gif, jpg in found:
+            name = " ".join(word.capitalize() for word in video.stem.removesuffix("_latest").split("_") if word)
+            modified = datetime.fromtimestamp(mtime)
+            cameras_data.append({
+                "camera": name,
+                "timestamp": modified.strftime("%H:%M:%S"),
+                "date": modified.strftime("%Y/%m/%d"),
+                "event_type": "Restored file",
+                "duration": "Unknown",
+                "recording_id": f"restored_{int(mtime)}",
+                "restored": True,
+            })
+            self.recording_paths[name] = str(video)
+            if gif:
+                self.snapshot_paths[name] = str(gif)
+            if jpg:
+                self.jpg_snapshot_paths[name] = str(jpg)
 
     async def _discover_cameras(self) -> list[dict[str, Any]]:
         """Discover all Reolink cameras and their latest recordings."""
